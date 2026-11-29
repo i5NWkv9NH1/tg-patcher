@@ -69,6 +69,9 @@ fn resign_subdir(dir: &Path, identity: &str, extensions: &[&str]) {
         .into_iter()
         .filter_map(|e| e.ok())
     {
+        if entry.path_is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if extensions.iter().any(|ext| name.ends_with(ext)) {
@@ -87,6 +90,30 @@ pub fn resign_telegram_bundle(
         .arg("-cr")
         .arg(app_path)
         .output();
+
+    resign_subdir(
+        &app_path.join("Contents/Helpers"),
+        sign_identity,
+        &[".app", ".xpc"],
+    );
+    // * 对 Contents/Helpers 下无后缀的独立辅助可执行文件 (如 TelegramUpdateDelta) 单独重签
+    let helpers_dir = app_path.join("Contents/Helpers");
+    if helpers_dir.exists()
+        && let Ok(entries) = fs::read_dir(&helpers_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && !p.is_symlink() {
+                sign_single_item(&p, sign_identity, None, None);
+            }
+        }
+    }
+    // * 若使用 --no-bloat 保留了 Sparkle 2 的无后缀 Autoupdate，提前签名避免 framework 验签失败
+    let sparkle2_autoupdate =
+        app_path.join("Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate");
+    if sparkle2_autoupdate.is_file() {
+        sign_single_item(&sparkle2_autoupdate, sign_identity, None, None);
+    }
 
     resign_subdir(
         &app_path.join("Contents/Frameworks"),

@@ -140,27 +140,33 @@ pub fn clean_telegram_logs() -> Result<u64, std::io::Error> {
     Ok(freed)
 }
 
-// * 移除无用组件 (TelegramShare.appex 分享扩展与 Sparkle 自动更新器)
+// * 移除无用组件 (TelegramShare.appex 分享扩展与 Sparkle 1/2 自动更新器)
 pub fn remove_bloatware(app_path: &Path) -> Result<Vec<String>, std::io::Error> {
     let mut removed = Vec::new();
     let targets = [
         app_path.join("Contents/PlugIns/TelegramShare.appex"),
         app_path.join("Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Autoupdate.app"),
         app_path.join("Contents/Frameworks/Sparkle.framework/Versions/A/Updater.app"),
+        app_path.join("Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"),
+        app_path.join("Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app"),
+        app_path.join("Contents/Frameworks/Sparkle.framework/Autoupdate"),
+        app_path.join("Contents/Frameworks/Sparkle.framework/Updater.app"),
     ];
     for target in &targets {
-        if target.exists() {
-            if target.is_dir() {
-                fs::remove_dir_all(target)?;
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            let res = if meta.is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(target)
             } else {
-                fs::remove_file(target)?;
+                fs::remove_file(target)
+            };
+            if res.is_ok() {
+                let name = target
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                removed.push(name);
             }
-            let name = target
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            removed.push(name);
         }
     }
     Ok(removed)
@@ -178,7 +184,7 @@ pub fn prune_locales(app_path: &Path) -> Result<Vec<String>, std::io::Error> {
         "zh_TW.lproj",
     ];
     for entry in WalkDir::new(app_path)
-        .max_depth(6)
+        .max_depth(8)
         .into_iter()
         .filter_map(|e| e.ok())
     {
@@ -189,10 +195,11 @@ pub fn prune_locales(app_path: &Path) -> Result<Vec<String>, std::io::Error> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.ends_with(".lproj") && !keep_list.contains(&name) {
-            if fs::remove_dir_all(path).is_ok() {
-                pruned.push(name.to_string());
-            }
+        if name.ends_with(".lproj")
+            && !keep_list.contains(&name)
+            && fs::remove_dir_all(path).is_ok()
+        {
+            pruned.push(name.to_string());
         }
     }
     Ok(pruned)

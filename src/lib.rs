@@ -5,9 +5,9 @@ use clap::Parser;
 use console::style;
 use dialoguer::MultiSelect;
 use features::clean::format_size;
-use features::inspect::run_inspect;
+use features::inspect::run_inspect_at;
 use features::macho::InjectResult;
-use features::patch::{PatchOptions, PatchReport, run_pipeline};
+use features::patch::{PatchOptions, PatchReport};
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
 
@@ -31,7 +31,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "no-bloat",
-        help = "跳过删除 TelegramShare.appex 与 Autoupdate.app"
+        help = "跳过删除 TelegramShare.appex 与 Sparkle 自动更新器"
     )]
     pub no_bloat: bool,
 
@@ -60,6 +60,13 @@ pub struct CliArgs {
         help = "诊断模式：探测 Telegram.app 结构、去广告命中状态与 ARM64 交叉引用地址"
     )]
     pub inspect: bool,
+
+    #[arg(
+        long = "app",
+        default_value = "/Applications/Telegram.app",
+        help = "目标 Telegram.app 路径"
+    )]
+    pub app: std::path::PathBuf,
 
     #[arg(short = 'v', long = "verbose", help = "输出详细调试日志")]
     pub verbose: bool,
@@ -183,21 +190,26 @@ pub fn run() {
     let args = CliArgs::parse();
     init_tracing(args.verbose);
     if args.inspect {
-        run_inspect();
+        run_inspect_at(&args.app);
         return;
     }
     println!(
         "{}",
-        style("macOS 原生 Telegram 客户端增强与精简工具 v0.1.0")
-            .bold()
-            .cyan()
+        style(concat!(
+            "macOS 原生 Telegram 客户端增强与精简工具 v",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .bold()
+        .cyan()
     );
-    check_root_privilege();
+    if args.app == std::path::Path::new("/Applications/Telegram.app") {
+        check_root_privilege();
+    }
     let is_interactive = !args.yes && console::user_attended();
     let options = if is_interactive {
         let items = [
             "1. 注入增强补丁 (顶部「⚡ 增强设置」菜单 / 破防截屏 / 屏蔽频道广告 / 解除禁止选中 / 禁用自动更新)",
-            "2. 删除无用组件 (移除 TelegramShare.appex 分享扩展与 Autoupdate.app)",
+            "2. 删除无用组件 (移除 TelegramShare.appex 分享扩展与 Sparkle 自动更新器)",
             "3. 清理多余语言包 (仅保留简繁中文与英文)",
             "4. 提取纯 arm64 架构 (lipo 剥离主程序与 Swift 库的 x86_64 代码)",
             "5. 顺手清理运行日志 (仅删 stable/logs，保留所有媒体缓存)",
@@ -222,7 +234,7 @@ pub fn run() {
         args.to_patch_options()
     };
 
-    match run_pipeline(&options) {
+    match features::patch::run_pipeline_at(&args.app, &options) {
         Ok(report) => print_summary(&report),
         Err(e) => {
             eprintln!("{}", style(format!("处理失败: {e}")).red().bold());

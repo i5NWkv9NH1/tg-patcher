@@ -348,7 +348,7 @@ pub fn verify_adblock_signatures(file_data: &[u8]) -> Result<Vec<AdBlockSpotRepo
             matched_vas: Vec::new(),
         },
         AdBlockSpotReport {
-            name: "关卡2: 广告数组长度读取 (ldr x27 -> mov x27, #0)",
+            name: "关卡2: 广告数组长度读取 (mov x27/x22, #0)",
             matched_vas: Vec::new(),
         },
         AdBlockSpotReport {
@@ -363,8 +363,10 @@ pub fn verify_adblock_signatures(file_data: &[u8]) -> Result<Vec<AdBlockSpotRepo
     let code_base_va =
         layout.text_vmaddr + (layout.code_sec_offset.saturating_sub(layout.text_fileoff)) as u64;
     let words: Vec<u32> = code_bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
 
     for (idx, w) in words.windows(5).enumerate() {
@@ -382,6 +384,18 @@ pub fn verify_adblock_signatures(file_data: &[u8]) -> Result<Vec<AdBlockSpotRepo
             reports[2]
                 .matched_vas
                 .push(code_base_va + ((idx + 1) * 4) as u64);
+        }
+    }
+    // * 13.3.0 SharedCore 内联模式: ldr x22, [x26, #0x10] -> mov x22, #0
+    for (idx, w) in words.windows(6).enumerate() {
+        if w[0] == 0xf9400b56
+            && w[1] == 0xd102f3a8
+            && w[2] == 0xb8100119
+            && w[3] == 0xd10323a8
+            && w[4] == 0xf810011a
+            && (w[5] & 0xff00001f) == 0xb4000016
+        {
+            reports[1].matched_vas.push(code_base_va + (idx * 4) as u64);
         }
     }
     Ok(reports)

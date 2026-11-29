@@ -1,6 +1,6 @@
 // * 核心补丁流水线：平稳退出、缓存目录无损迁移、精简组件、架构裁减、注入与重签名
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -89,23 +89,38 @@ fn stop_telegram_gracefully() {
 }
 
 pub fn run_pipeline(options: &PatchOptions) -> Result<PatchReport, String> {
-    let app_path = PathBuf::from("/Applications/Telegram.app");
+    run_pipeline_at(Path::new("/Applications/Telegram.app"), options)
+}
+
+pub fn run_pipeline_at(app_path: &Path, options: &PatchOptions) -> Result<PatchReport, String> {
     if !app_path.exists() {
-        return Err("未在系统中检测到 /Applications/Telegram.app".to_string());
+        return Err(format!("未在系统中检测到 {}", app_path.display()));
+    }
+    // * 1. 先平稳关闭 Telegram，确保 SQLite 数据库落盘后再做目录迁移与二进制替换
+    if app_path == Path::new("/Applications/Telegram.app") {
+        stop_telegram_gracefully();
+    }
+    run_pipeline_on_bundle(app_path, options)
+}
+
+pub fn run_pipeline_on_bundle(
+    app_path: &Path,
+    options: &PatchOptions,
+) -> Result<PatchReport, String> {
+    if !app_path.exists() {
+        return Err(format!("未检测到目标客户端: {}", app_path.display()));
     }
     let mut report = PatchReport {
-        initial_size: calculate_dir_size(&app_path),
+        initial_size: calculate_dir_size(app_path),
         ..Default::default()
     };
     info!(
-        "开始处理客户端: 「Telegram.app」 (当前体积: {})",
+        "开始处理客户端: 「{}」 (当前体积: {})",
+        app_path.display(),
         format_size(report.initial_size)
     );
 
-    let entitlements_xml = extract_or_default_entitlements(&app_path);
-
-    // * 1. 先平稳关闭 Telegram，确保 SQLite 数据库落盘后再做目录迁移与二进制替换
-    stop_telegram_gracefully();
+    let entitlements_xml = extract_or_default_entitlements(app_path);
 
     // * 2. 自动把旧 TelegramPatcher 数据目录无损迁移至 ru.keepcoder.Telegram
     match migrate_legacy_data_dir() {
@@ -128,7 +143,7 @@ pub fn run_pipeline(options: &PatchOptions) -> Result<PatchReport, String> {
 
     // * 3. 移除无用组件
     if options.remove_bloatware {
-        match remove_bloatware(&app_path) {
+        match remove_bloatware(app_path) {
             Ok(removed) => {
                 if !removed.is_empty() {
                     info!(
@@ -145,7 +160,7 @@ pub fn run_pipeline(options: &PatchOptions) -> Result<PatchReport, String> {
 
     // * 4. 清理多余语言包
     if options.prune_locales {
-        match prune_locales(&app_path) {
+        match prune_locales(app_path) {
             Ok(pruned) => {
                 if !pruned.is_empty() {
                     info!("已清理多余语言包: {} 个", pruned.len());
@@ -158,7 +173,7 @@ pub fn run_pipeline(options: &PatchOptions) -> Result<PatchReport, String> {
 
     // * 5. 提取纯 arm64 架构
     if options.thin_arm64 {
-        match thin_arm64_binaries(&app_path) {
+        match thin_arm64_binaries(app_path) {
             Ok(count) => {
                 if count > 0 {
                     info!("已完成纯 arm64 架构转换: {count} 个通用二进制");
@@ -202,14 +217,15 @@ pub fn run_pipeline(options: &PatchOptions) -> Result<PatchReport, String> {
         }
     }
 
-    // * 7. 由内向外重签名（含 XPCServices）
-    if let Err(e) = resign_telegram_bundle(&app_path, &entitlements_xml, &options.sign_identity) {
+    // * 7. 由内向外重签名（含 Helpers / Frameworks / XPCServices / PlugIns）
+    if let Err(e) = resign_telegram_bundle(app_path, &entitlements_xml, &options.sign_identity) {
         warn!("重签名过程中发生异常: {e}");
     }
 
-    report.final_size = calculate_dir_size(&app_path);
+    report.final_size = calculate_dir_size(app_path);
     info!(
-        "处理完成: 「Telegram.app」 (当前体积: {})",
+        "处理完成: 「{}」 (当前体积: {})",
+        app_path.display(),
         format_size(report.final_size)
     );
     Ok(report)

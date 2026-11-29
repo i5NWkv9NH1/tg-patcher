@@ -31,6 +31,9 @@ static ORIG_CHAT_INTERACTION_INIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CONTEXT_MENU_POPUP: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SPARKLE_CHECK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SPARKLE_BG: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SPU_CHECK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SPU_BG: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SPU_INFO: AtomicUsize = AtomicUsize::new(0);
 static DISABLE_SELECT_IVAR_OFFSET: AtomicIsize = AtomicIsize::new(-1);
 static SPONSORED_ORIG_IMPS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
 
@@ -356,13 +359,14 @@ unsafe fn refresh_all_windows_sharing_type() {
     }
 }
 
-// * 4. 启动期单线程 ARM64 指令修补（仅扫描 __text 代码节，杜绝运行时改写代码页触发崩溃）
+// * 4. 启动期单线程 ARM64 指令修补（仅扫描主程序与 SharedCore 的 __text 代码节，杜绝运行时改写代码页触发崩溃）
 struct AdPatchSpot {
     addr: usize,
     patch_insn: u32,
 }
 
-unsafe fn find_telegram_text_section() -> Option<(usize, usize, &'static [u32])> {
+unsafe fn find_patch_text_sections() -> Vec<(usize, usize, &'static [u32])> {
+    let mut sections = Vec::new();
     unsafe {
         let count = _dyld_image_count();
         for i in 0..count {
@@ -371,7 +375,8 @@ unsafe fn find_telegram_text_section() -> Option<(usize, usize, &'static [u32])>
                 continue;
             }
             let name_bytes = CStr::from_ptr(name_ptr).to_bytes();
-            if !name_bytes.ends_with(b"/MacOS/Telegram") {
+            // * 13.2.0 及更早版本广告逻辑在主程序内，13.3.0 起迁入 SharedCore.framework
+            if !name_bytes.ends_with(b"/MacOS/Telegram") && !name_bytes.ends_with(b"/SharedCore") {
                 continue;
             }
             let base = _dyld_get_image_header(i) as usize;
@@ -383,6 +388,7 @@ unsafe fn find_telegram_text_section() -> Option<(usize, usize, &'static [u32])>
                 if cmd == 0x19 && cmdsize >= 72 {
                     let segname = std::slice::from_raw_parts((cur + 8) as *const u8, 16);
                     if segname.starts_with(b"__TEXT\0") {
+                        let text_fileoff = *((cur + 40) as *const u64) as usize;
                         let nsects = *((cur + 64) as *const u32) as usize;
                         let mut sec_cur = cur + 72;
                         for _ in 0..nsects {
@@ -393,11 +399,15 @@ unsafe fn find_telegram_text_section() -> Option<(usize, usize, &'static [u32])>
                             if sectname.starts_with(b"__text\0") {
                                 let sec_size = *((sec_cur + 40) as *const u64) as usize;
                                 let sec_off = *((sec_cur + 48) as *const u32) as usize;
-                                let words = std::slice::from_raw_parts(
-                                    (base + sec_off) as *const u32,
-                                    sec_size / 4,
-                                );
-                                return Some((base, sec_off, words));
+                                let rel_off = sec_off.saturating_sub(text_fileoff);
+                                if sec_size >= 4 {
+                                    let words = std::slice::from_raw_parts(
+                                        (base + rel_off) as *const u32,
+                                        sec_size / 4,
+                                    );
+                                    sections.push((base, rel_off, words));
+                                }
+                                break;
                             }
                             sec_cur += 80;
                         }
@@ -406,47 +416,59 @@ unsafe fn find_telegram_text_section() -> Option<(usize, usize, &'static [u32])>
                 cur += cmdsize;
             }
         }
-        None
     }
+    sections
 }
 
 fn resolve_ad_patch_spots() -> Vec<AdPatchSpot> {
     let mut spots = Vec::new();
-    let Some((base, sec_off, words)) = (unsafe { find_telegram_text_section() }) else {
-        return spots;
-    };
+    for (base, rel_off, words) in unsafe { find_patch_text_sections() } {
+        // * 关卡 1: AdMessagesHistoryContextImpl.init 本地 5 分钟缓存广告分支 (b.le -> NOP)
+        if let Some(idx) = words
+            .windows(5)
+            .position(|w| w[0] == 0x1e780108 && w[1] == 0x7104b108 && w[3] == 0x6b1b011f)
+        {
+            spots.push(AdPatchSpot {
+                addr: base + rel_off + (idx + 4) * 4,
+                patch_insn: 0xd503201f,
+            });
+        }
 
-    // * 关卡 1: AdMessagesHistoryContextImpl.init 本地 5 分钟缓存广告分支 (b.le -> NOP)
-    if let Some(idx) = words
-        .windows(5)
-        .position(|w| w[0] == 0x1e780108 && w[1] == 0x7104b108 && w[3] == 0x6b1b011f)
-    {
-        spots.push(AdPatchSpot {
-            addr: base + sec_off + (idx + 4) * 4,
-            patch_insn: 0xd503201f,
-        });
-    }
+        // * 关卡 2 (13.2.0 模式): AdMessages 状态构建循环的广告数组长度 (ldr x27, [x19, #0x10] -> mov x27, #0)
+        if let Some(idx) = words
+            .windows(3)
+            .position(|w| w[0] == 0xf9400a7b && w[1] == 0xd2800015 && w[2] == 0x92420b1c)
+        {
+            spots.push(AdPatchSpot {
+                addr: base + rel_off + idx * 4,
+                patch_insn: 0xd280001b,
+            });
+        }
 
-    // * 关卡 2: AdMessages 状态构建循环的广告数组长度 (ldr x27, [x19, #0x10] -> mov x27, #0)
-    if let Some(idx) = words
-        .windows(3)
-        .position(|w| w[0] == 0xf9400a7b && w[1] == 0xd2800015 && w[2] == 0x92420b1c)
-    {
-        spots.push(AdPatchSpot {
-            addr: base + sec_off + idx * 4,
-            patch_insn: 0xd280001b,
-        });
-    }
+        // * 关卡 2 (13.3.0 模式): SharedCore 内联状态构建读取缓存广告数组长度 (ldr x22, [x26, #0x10] -> mov x22, #0)
+        if let Some(idx) = words.windows(6).position(|w| {
+            w[0] == 0xf9400b56
+                && w[1] == 0xd102f3a8
+                && w[2] == 0xb8100119
+                && w[3] == 0xd10323a8
+                && w[4] == 0xf810011a
+                && (w[5] & 0xff00001f) == 0xb4000016
+        }) {
+            spots.push(AdPatchSpot {
+                addr: base + rel_off + idx * 4,
+                patch_insn: 0xd2800016,
+            });
+        }
 
-    // * 关卡 3: AdMessagesHistoryContextImpl.activate 网络拉取广告入口 (tbz -> NOP)
-    if let Some(idx) = words
-        .windows(3)
-        .position(|w| w[0] == 0x39420288 && (w[1] & 0xff00001f) == 0x36000008 && w[2] == 0xa9487bfd)
-    {
-        spots.push(AdPatchSpot {
-            addr: base + sec_off + (idx + 1) * 4,
-            patch_insn: 0xd503201f,
-        });
+        // * 关卡 3: AdMessagesHistoryContextImpl.activate 网络拉取广告入口 (tbz -> NOP)
+        if let Some(idx) = words.windows(3).position(|w| {
+            w[0] == 0x39420288 && (w[1] & 0xff00001f) == 0x36000008 && w[2] == 0xa9487bfd
+        }) {
+            spots.push(AdPatchSpot {
+                addr: base + rel_off + (idx + 1) * 4,
+                patch_insn: 0xd503201f,
+            });
+        }
     }
 
     spots
@@ -593,6 +615,45 @@ unsafe extern "C" fn hooked_sparkle_bg(this: *mut c_void, sel: *mut c_void) {
         return;
     }
     let orig = ORIG_SPARKLE_BG.load(Ordering::Acquire);
+    if orig != 0 {
+        unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(orig);
+            f(this, sel);
+        }
+    }
+}
+
+unsafe extern "C" fn hooked_spu_check(this: *mut c_void, sel: *mut c_void) {
+    if OPT_DISABLE_SPARKLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let orig = ORIG_SPU_CHECK.load(Ordering::Acquire);
+    if orig != 0 {
+        unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(orig);
+            f(this, sel);
+        }
+    }
+}
+
+unsafe extern "C" fn hooked_spu_bg(this: *mut c_void, sel: *mut c_void) {
+    if OPT_DISABLE_SPARKLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let orig = ORIG_SPU_BG.load(Ordering::Acquire);
+    if orig != 0 {
+        unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(orig);
+            f(this, sel);
+        }
+    }
+}
+
+unsafe extern "C" fn hooked_spu_info(this: *mut c_void, sel: *mut c_void) {
+    if OPT_DISABLE_SPARKLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let orig = ORIG_SPU_INFO.load(Ordering::Acquire);
     if orig != 0 {
         unsafe {
             let f: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(orig);
@@ -1015,7 +1076,7 @@ unsafe fn install_objc_hooks() {
             }
         }
 
-        // * 5. 始终 Hook Sparkle SUUpdater 并保存原实现，由原子开关控制实时放行或拦截
+        // * 5. 始终 Hook Sparkle 1 (SUUpdater) 与 Sparkle 2 (SPUUpdater)，由原子开关控制实时放行或拦截
         let sparkle_cls = objc_getClass(c"SUUpdater".as_ptr());
         if !sparkle_cls.is_null() {
             let m1 = class_getInstanceMethod(
@@ -1033,6 +1094,31 @@ unsafe fn install_objc_hooks() {
             if !m2.is_null() {
                 ORIG_SPARKLE_BG.store(method_getImplementation(m2) as usize, Ordering::Release);
                 method_setImplementation(m2, hooked_sparkle_bg as *mut c_void);
+            }
+        }
+        let spu_cls = objc_getClass(c"SPUUpdater".as_ptr());
+        if !spu_cls.is_null() {
+            let m1 =
+                class_getInstanceMethod(spu_cls, sel_registerName(c"checkForUpdates".as_ptr()));
+            if !m1.is_null() {
+                ORIG_SPU_CHECK.store(method_getImplementation(m1) as usize, Ordering::Release);
+                method_setImplementation(m1, hooked_spu_check as *mut c_void);
+            }
+            let m2 = class_getInstanceMethod(
+                spu_cls,
+                sel_registerName(c"checkForUpdatesInBackground".as_ptr()),
+            );
+            if !m2.is_null() {
+                ORIG_SPU_BG.store(method_getImplementation(m2) as usize, Ordering::Release);
+                method_setImplementation(m2, hooked_spu_bg as *mut c_void);
+            }
+            let m3 = class_getInstanceMethod(
+                spu_cls,
+                sel_registerName(c"checkForUpdateInformation".as_ptr()),
+            );
+            if !m3.is_null() {
+                ORIG_SPU_INFO.store(method_getImplementation(m3) as usize, Ordering::Release);
+                method_setImplementation(m3, hooked_spu_info as *mut c_void);
             }
         }
 
