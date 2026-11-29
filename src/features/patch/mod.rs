@@ -10,7 +10,10 @@ use crate::features::clean::{
     remove_bloatware, thin_arm64_binaries,
 };
 use crate::features::macho::{InjectResult, inject_file};
-use crate::features::sign::{extract_or_default_entitlements, resign_telegram_bundle};
+use crate::features::sign::{
+    extract_or_default_entitlements, resign_telegram_bundle_with_sub_entitlements,
+    snapshot_subbundle_entitlements,
+};
 
 pub const PATCH_DYLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libtg_patch.dylib"));
 
@@ -121,6 +124,7 @@ pub fn run_pipeline_on_bundle(
     );
 
     let entitlements_xml = extract_or_default_entitlements(app_path);
+    let sub_entitlements = snapshot_subbundle_entitlements(app_path);
 
     // * 2. 自动把旧 TelegramPatcher 数据目录无损迁移至 ru.keepcoder.Telegram
     match migrate_legacy_data_dir() {
@@ -218,7 +222,12 @@ pub fn run_pipeline_on_bundle(
     }
 
     // * 7. 由内向外重签名（含 Helpers / Frameworks / XPCServices / PlugIns）
-    if let Err(e) = resign_telegram_bundle(app_path, &entitlements_xml, &options.sign_identity) {
+    if let Err(e) = resign_telegram_bundle_with_sub_entitlements(
+        app_path,
+        &entitlements_xml,
+        &options.sign_identity,
+        &sub_entitlements,
+    ) {
         warn!("重签名过程中发生异常: {e}");
     }
 
